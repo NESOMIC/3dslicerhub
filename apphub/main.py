@@ -1493,6 +1493,47 @@ def stop_remove_container(name, force_remove=False):
             logger.info(f"container {name} : does not exist")
 
 
+@app.get("/services/nsm-diag/api/diagnose")
+def nsm_diag_diagnose(request: Request):
+    """
+    Why is this browser's session desktop unreachable? Called by the overlay script injected into
+    the KasmVNC page (apphub/nsm_diag/static/vnc_overlay.js) when the VNC connection drops.
+
+    The "source" cookie names the session, as for every other session route, so a user only ever
+    learns about their own session. Read-only. Same answer format as JupyterHub's
+    /services/nsm-diag (code, action, retry_after, title/message in es and en).
+    """
+    from starlette.responses import JSONResponse
+    from apphub.nsm_diag import diagnose
+    from apphub.nsm_diag.kubectl import collect_by_label, deployment_exists
+
+    headers = {"Cache-Control": "no-store"}
+    session_id = request.cookies.get("source")
+    if not session_id:
+        return JSONResponse({"error": "no session"}, status_code=401, headers=headers)
+    db = orm_session_maker()
+    try:
+        s = db.query(AppSession).get(session_id)
+        name = None
+        if s is not None:
+            name = s.container_name or CONTAINER_NAME_PREFIX + container_orchestrator.get_valid_name(s.user)
+    except Exception:
+        s, name = None, None
+    finally:
+        db.close()
+
+    if name is None:
+        # The session row is gone: closed by its owner, by an admin or by the inactivity culler
+        d = diagnose(None, session={"exists": False, "stopped": True})
+    else:
+        exists = deployment_exists(f"deploy-{name}")
+        objs = collect_by_label(f"app-user={name}")
+        session = {"exists": exists is not False, "stopped": exists is False, "ready": None, "pending": None}
+        d = diagnose(objs["pod"], objs["events"], objs["node"], objs["node_events"], session=session)
+    logger.info(f"nsm-diag session={session_id} code={d.code}")
+    return JSONResponse(d.to_dict(), headers=headers)
+
+
 @app.api_route("/{path_name:path}", methods=["GET"])
 def catch_all(path_name: str, request: Request):
     logger.debug(f"Unknown path: {path_name}")

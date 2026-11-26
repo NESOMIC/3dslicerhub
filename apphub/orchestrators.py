@@ -394,6 +394,11 @@ class Kubernetes(IContainerOrchestrator):
                    # Only the bundle is served to the browser; core/util/browser.js is not
                    f"sed -i '/{clip_src}/c\\{clip_new}' /usr/share/kasmvnc/www/dist/main.bundle.js")
 
+        # Overlay that explains a dropped connection (OOM, eviction, node down...) by asking the
+        # hub's /services/nsm-diag; see apphub/nsm_diag/static/vnc_overlay.js
+        from apphub.nsm_diag.vnc import kasm_patch
+        patches += " && " + kasm_patch()
+
         patches = escape_for_yaml(patches)
 
         # Load the manifest from a file with replaceable strings
