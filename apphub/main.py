@@ -1493,6 +1493,88 @@ def stop_remove_container(name, force_remove=False):
             logger.info(f"container {name} : does not exist")
 
 
+def _nsm_admin_denied(request: Request):
+    """
+    Guard of /services/nsm-admin/*: the NESOMIC backend's System status screen lists and closes
+    sessions through these routes. Bearer token = env NSM_ADMIN_TOKEN (Secret nsm-hub-admin, also
+    given to ngd-app); without the variable the routes do not exist (404).
+    """
+    import hmac
+    from starlette.responses import JSONResponse
+    expected = os.getenv("NSM_ADMIN_TOKEN", "")
+    if not expected:
+        return JSONResponse({"error": "not found"}, status_code=404)
+    auth = request.headers.get("Authorization", "")
+    given = auth[7:] if auth.startswith("Bearer ") else ""
+    if not hmac.compare_digest(given.encode(), expected.encode()):
+        return JSONResponse({"error": "forbidden"}, status_code=403)
+    return None
+
+
+def _nsm_session_row(s):
+    info = s.info or {}
+    name = s.container_name or CONTAINER_NAME_PREFIX + container_orchestrator.get_valid_name(s.user)
+    return {
+        "session": str(s.uuid), "user": s.user, "email": s.email, "container": name,
+        "created_at": s.created_at.isoformat() if s.created_at else None,
+        "last_activity": s.last_activity.isoformat() if s.last_activity else None,
+        "shared": bool(info.get("shared")), "shared_interactive": bool(info.get("shared_interactive")),
+        "gpu": bool(getattr(s, "gpu", False)),
+    }
+
+
+@app.get("/services/nsm-admin/sessions")
+def nsm_admin_sessions(request: Request):
+    """Sessions this hub knows, with the container (= pod label app-user) each one runs in."""
+    from starlette.responses import JSONResponse
+    denied = _nsm_admin_denied(request)
+    if denied:
+        return denied
+    db = orm_session_maker()
+    try:
+        rows = [_nsm_session_row(s) for s in db.query(AppSession).all()]
+    finally:
+        db.close()
+    return JSONResponse({"sessions": rows}, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/services/nsm-admin/sessions/close")
+async def nsm_admin_close(request: Request, container: str):
+    """
+    Close a session from the System status screen: stop and remove its container (Deployment) and
+    delete the session row(s) that point at it, then refresh nginx -- what the user's own "Close
+    session" does. Works for a container whose row is already gone (orphan) and for a row whose
+    container is already gone. The user's documents volume is kept.
+    """
+    from starlette.responses import JSONResponse
+    denied = _nsm_admin_denied(request)
+    if denied:
+        return denied
+    if not container.startswith(CONTAINER_NAME_PREFIX):
+        return JSONResponse({"error": f"not a session container of this hub: {container}"}, status_code=400)
+    with db_access_lock:
+        db = orm_session_maker()
+        try:
+            rows = [s for s in db.query(AppSession).all() if _nsm_session_row(s)["container"] == container]
+            removed_container = False
+            if container_orchestrator.get_container_status(container):
+                stop_remove_container(container, True)
+                removed_container = True
+            for s in rows:
+                logger.info(f"nsm-admin: deleting session {s.uuid} ({s.email})")
+                db.delete(s)
+            db.commit()
+            try:
+                await refresh_nginx(container_orchestrator, db, nginx_config_path, domain, app_hub_address)
+            except Exception as e:  # the session is gone already; a stale nginx location is harmless
+                logger.warning(f"nsm-admin: nginx refresh after closing {container} failed: {e}")
+        finally:
+            db.close()
+    logger.info(f"nsm-admin: closed {container}: container removed={removed_container}, sessions={len(rows)}")
+    return JSONResponse({"container": container, "container_removed": removed_container,
+                         "sessions_deleted": len(rows)})
+
+
 @app.get("/services/nsm-diag/api/diagnose")
 def nsm_diag_diagnose(request: Request):
     """
