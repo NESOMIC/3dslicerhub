@@ -1575,6 +1575,60 @@ async def nsm_admin_close(request: Request, container: str):
                          "sessions_deleted": len(rows)})
 
 
+def _session_loader_address(email: str):
+    """(container, "<pod ip>:<loader port>") of the running session of this e-mail, or (None, reason)"""
+    db = orm_session_maker()
+    try:
+        s = next((r for r in db.query(AppSession).all() if (r.email or "").lower() == email.lower()), None)
+        if s is None:
+            return None, "no session"
+        name = s.container_name or CONTAINER_NAME_PREFIX + container_orchestrator.get_valid_name(s.user)
+    finally:
+        db.close()
+    ip = container_orchestrator.get_container_ip(name, network_id)
+    if not ip:
+        return None, "session not running"
+    host = name if os.getenv("CONTAINER_ORCHESTRATOR", "docker_compose") != "kubernetes" else ip
+    return name, f"{host}:{int(os.getenv('SESSION_LOADER_PORT', '2016'))}"
+
+
+@app.post("/services/nsm-push/load")
+async def nsm_push_load(request: Request):
+    """
+    Put data into a user's running Slicer session (NESOMIC "Load into 3D Slicer" button).
+    Body {"email", "url", "name", "study_uids"}; the URL is a single-use ticket of the NESOMIC backend,
+    downloaded by the loader inside the session (docker-slicer src/nesomic/nesomic_loader.py, port 2016).
+    Same bearer token as nsm-admin: only the NESOMIC backend calls this. 409 when the user has no
+    running session (the GUI then offers to open one).
+    """
+    from starlette.responses import JSONResponse
+    denied = _nsm_admin_denied(request)
+    if denied:
+        return denied
+    try:
+        body = await request.json()
+        email, url = str(body["email"]), str(body["url"])
+    except Exception:
+        return JSONResponse({"error": "email and url are required"}, status_code=400)
+    name, address = await asyncio.to_thread(_session_loader_address, email)
+    if name is None:
+        return JSONResponse({"error": address}, status_code=409)
+    payload = {"url": url, "name": str(body.get("name") or "study")[:200],
+               "study_uids": [str(u) for u in (body.get("study_uids") or [])][:100]}
+    try:
+        r = await asyncio.to_thread(requests.post, f"http://{address}/nesomic/load", json=payload, timeout=10)
+    except RequestException as e:
+        logger.warning(f"nsm-push: loader of {name} unreachable: {e}")
+        return JSONResponse({"error": "the session is starting or has no loader; try again in a minute"},
+                            status_code=503)
+    logger.info(f"nsm-push: {email} -> {name}: {r.status_code}")
+    try:
+        answer = r.json()
+    except ValueError:
+        answer = {"error": r.text[:200]}
+    return JSONResponse({"container": name, **answer}, status_code=r.status_code)
+
+
 @app.get("/services/nsm-diag/api/diagnose")
 def nsm_diag_diagnose(request: Request):
     """
