@@ -12,6 +12,7 @@ App Hub aims to imitate the functionality of JupyterHub, but for Desktop Apps wh
 """
 import asyncio
 import datetime
+import json
 import os
 import re
 import sys
@@ -272,7 +273,7 @@ async def welcome_and_login_page(request: Request):
     # Jinja2 template with login page
     is_ngd_auth = NEXTGENDEM_BASE_URL is not None
     _ = dict(request=request, is_ngd_auth=is_ngd_auth)
-    return templates.TemplateResponse("login.html", _)
+    return templates.TemplateResponse(request, "login.html", _)
 
 
 async def check_credentials(user, password):
@@ -298,6 +299,25 @@ APP_ADMIN_ROLE = os.getenv('APP_ADMIN_ROLE', '3dslicer-admin')
 # SESSION_GPU=true: every session requests one nvidia.com/gpu (and tolerates the GPU taint). Off by
 # default: without GPU nodes such a session would stay Pending. 3D Slicer then renders in software.
 SESSION_GPU = os.getenv('SESSION_GPU', 'false').strip().lower() in ('1', 'true', 'yes')
+
+# The administrator may change that default while the hub runs (NESOMIC's System status screen,
+# /services/nsm-admin/settings): the choice is kept in a small file on the hub's data volume and
+# read when a session is created, so it holds for the sessions started from then on and survives
+# a restart of the hub. Without the file, SESSION_GPU above decides.
+NSM_SETTINGS_FILE = os.getenv('NSM_SETTINGS_FILE', '/srv/nsm_settings.json')
+
+
+def session_gpu_enabled() -> bool:
+    try:
+        with open(NSM_SETTINGS_FILE) as f:
+            v = json.load(f).get("session_gpu")
+        if isinstance(v, bool):
+            return v
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        logger.warning(f"settings file {NSM_SETTINGS_FILE} unreadable ({e}); using SESSION_GPU")
+    return SESSION_GPU
 
 # USE_KEYCLOAK=true: the "Continue with Google" button goes through the Nesomic Keycloak realm (client
 # nesomic-hub, Google identity provider behind it, kc_idp_hint=google so the Keycloak page is skipped)
@@ -661,7 +681,7 @@ async def auth_google(code: str, request: Request):
                                         </html>""", status_code=401)
             
     username = user_info["id"]
-    if SESSION_GPU or re.match(r".*_gpu$", user_info["id"]):
+    if session_gpu_enabled() or re.match(r".*_gpu$", user_info["id"]):
         gpu = True
     else:
         gpu = False
@@ -786,7 +806,7 @@ async def auth_google(code: str, request: Request):
 async def login(login_form: OAuth2PasswordRequestForm = Depends()):
     username = login_form.username
     password = login_form.password
-    if SESSION_GPU or re.match(r".*_gpu$", login_form.username):
+    if session_gpu_enabled() or re.match(r".*_gpu$", login_form.username):
         gpu = True
     else:
         gpu = False
@@ -1536,6 +1556,35 @@ def nsm_admin_sessions(request: Request):
     finally:
         db.close()
     return JSONResponse({"sessions": rows}, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/services/nsm-admin/settings")
+def nsm_admin_settings(request: Request):
+    """What new sessions get: {"session_gpu": bool, "session_gpu_default": bool (env SESSION_GPU)}."""
+    from starlette.responses import JSONResponse
+    denied = _nsm_admin_denied(request)
+    if denied:
+        return denied
+    return JSONResponse({"session_gpu": session_gpu_enabled(), "session_gpu_default": SESSION_GPU},
+                        headers={"Cache-Control": "no-store"})
+
+
+@app.post("/services/nsm-admin/settings")
+def nsm_admin_set_settings(request: Request, session_gpu: bool):
+    """
+    Choose whether the sessions started from now on ask for a GPU (and so run on the GPU nodes) or
+    render in software on ordinary nodes. Running sessions are not touched.
+    """
+    from starlette.responses import JSONResponse
+    denied = _nsm_admin_denied(request)
+    if denied:
+        return denied
+    tmp = NSM_SETTINGS_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump({"session_gpu": bool(session_gpu)}, f)
+    os.replace(tmp, NSM_SETTINGS_FILE)
+    logger.info(f"nsm-admin: session_gpu set to {bool(session_gpu)}")
+    return JSONResponse({"session_gpu": session_gpu_enabled(), "session_gpu_default": SESSION_GPU})
 
 
 @app.post("/services/nsm-admin/sessions/close")
