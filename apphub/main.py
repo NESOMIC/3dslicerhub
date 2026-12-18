@@ -11,6 +11,7 @@ App Hub aims to imitate the functionality of JupyterHub, but for Desktop Apps wh
 - https://docker-py.readthedocs.io/en/stable/
 """
 import asyncio
+import time
 import html
 import datetime
 import json
@@ -28,7 +29,7 @@ from fastapi.templating import Jinja2Templates
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy.orm.attributes import flag_modified
 from sqlalchemy import exc
-from starlette.responses import RedirectResponse, HTMLResponse
+from starlette.responses import RedirectResponse, HTMLResponse, JSONResponse
 
 from apphub import create_session_factory, create_local_orm, AppSession, create_tables, \
     get_domain_name
@@ -37,6 +38,7 @@ from contextlib import nullcontext
 from apphub.orchestrators import create_docker_network, IContainerOrchestrator, container_orchestrator_factory
 from apphub.volumes import create_all_volumes, volume_dict
 from apphub.helpers import get_container_internal_address
+from apphub import launch_progress
 from fastapi.logger import logger
 import logging.config
 import logging
@@ -687,74 +689,33 @@ async def auth_google(code: str, request: Request):
     else:
         gpu = False
     if await can_open_session(username):
-        async with session_create_lock:
-            session = orm_session_maker()
-            container_launched = False
-            try:
-                # orm_session_maker is a scoped_session, so this call can hand back a Session whose
-                # transaction began before another request committed. Under SQLite that snapshot
-                # hides the row and the lookup below wrongly concludes "no session yet". Ending the
-                # transaction first makes the query read current data.
-                session.rollback()
-                s = session.query(AppSession).filter(AppSession.user == username).first()
-                if not s:
-                    # Create new session (IF there is room)
-                    cont = count_active_session_containers(session)
-                    if cont < max_sessions:
-                        s = AppSession()
-                        s.uuid = uuid.uuid4()
-                        s.user = username
-                        s.email = user_info["email"]
-                        s.last_activity = datetime.datetime.now()
-                        s.gpu = gpu
-                        s.url_path = f"/{s.uuid}/"
-                        # Launch new app-through-VNC-in-browser container (it also sets the "container_name" field)
-                        await launch_app_web_container(s)
-                        container_launched = True
-                        pct = container_orchestrator.get_container_activity(s.container_name)
-                        s.info = {'CPU_pct': pct, 'shared': False}
-                        # Commit new
-                        session.add(s)
-                        session.commit()
-                        # Update nginx.conf and reread Nginx configuration
-                        await refresh_nginx(container_orchestrator, session, nginx_config_path, domain, app_hub_address)
-                    else:
-                        return HTMLResponse(content=f"""<!DOCTYPE html>
-
-                                                        <html>
-                                                            <head>
-                                                            <title>Max number of sessions reached</title>
-                                                            </head>
-                                                            <body>
-                                                            <p>Cannot open a new session, {max_sessions} reached. Please close other sessions</p>
-                                                            </body>
-                                                        </html>""", status_code=401)
-            except exc.IntegrityError:
-                # `user` and `email` are both UNIQUE, so this means a session for this user already
-                # exists -- another request won the race, or a previous attempt committed a row this
-                # transaction could not see. Adopt the existing session instead of failing with a
-                # 500 and leaving the winner's row behind with no way back to it.
-                #
-                # Deliberately NOT calling stop_remove_container: container_name is derived from the
-                # username, so "our" Deployment and the winner's are the same object. Removing it
-                # here would tear down the session we are about to hand back.
-                logger.warning(f"Session for {username} already exists; adopting it instead of creating a duplicate")
-                session.rollback()
-                s = session.query(AppSession).filter(AppSession.user == username).first()
-                if s is None:
-                    raise
-            except exc.SQLAlchemyError as e:
-                if container_launched:
-                    stop_remove_container(s.container_name)
-                    session.rollback()
-                raise e
-            finally:
-                session.close()
-
-            # Redirect to a session management page:
-            response = RedirectResponse(url=f"/sessions/{s.uuid}?page=main", status_code=302)
-            response.set_cookie(key="source", value=s.uuid)
+        # An existing session opens at once. A new one starts in the background, and the browser gets a page
+        # that shows how far it is (machine, storage, download, desktop), see launch_progress.py.
+        session = orm_session_maker()
+        try:
+            session.rollback()
+            existing = session.query(AppSession).filter(AppSession.user == username).first()
+            existing_uuid = str(existing.uuid) if existing else None
+        finally:
+            session.close()
+        if existing_uuid:
+            response = RedirectResponse(url=f"/sessions/{existing_uuid}?page=main", status_code=302)
+            response.set_cookie(key="source", value=existing_uuid)
             return response
+        now = time.time()
+        for k in [k for k, v in _launches.items() if now - v["started"] > 3600]:
+            _launches.pop(k, None)
+        launch_id = next((k for k, v in _launches.items() if v["user"] == username and v["state"] == "running"), None)
+        if launch_id is None:
+            launch_id = str(uuid.uuid4())
+            _launches[launch_id] = {"state": "running", "user": username, "uuid": None, "error": None, "gpu": gpu,
+                                    "container": CONTAINER_NAME_PREFIX + container_orchestrator.get_valid_name(username),
+                                    "started": now}
+            asyncio.create_task(_launch_session(launch_id, username, user_info["email"], gpu))
+        response = HTMLResponse(content=launch_progress.starting_page(
+            launch_id, "3D Slicer", "/static/images/nesomic_symbol.png", gpu))
+        response.set_cookie(key="launch", value=launch_id, httponly=True, samesite="lax")
+        return response
     else:
         return HTMLResponse(content="""<!DOCTYPE html>
                                         <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet" integrity="sha384-QWTKZyjpPEjISv5WaRU9OFeRpok6YctnYmDr5pNlyT2bRjXh0JMhjY6hW+ALEwIH" crossorigin="anonymous">
@@ -802,6 +763,101 @@ async def auth_google(code: str, request: Request):
 # Start (or resume) session
 # OBSOLETE: Login via form
 # ID = username
+
+# Launches in progress, by launch id (one gunicorn worker, see supervisord.conf). The OAuth callback answers at once
+# with launch_progress.starting_page(); the page polls /launch/<id>/status and ends at /launch/<id>/open.
+_launches: dict = {}
+
+
+async def _launch_session(launch_id, username, email, gpu):
+    rec = _launches[launch_id]
+    async with session_create_lock:
+        session = orm_session_maker()
+        container_launched = False
+        try:
+            # orm_session_maker is a scoped_session, so this call can hand back a Session whose
+            # transaction began before another request committed. Under SQLite that snapshot
+            # hides the row and the lookup below wrongly concludes "no session yet". Ending the
+            # transaction first makes the query read current data.
+            session.rollback()
+            s = session.query(AppSession).filter(AppSession.user == username).first()
+            if not s:
+                # Create new session (IF there is room)
+                cont = count_active_session_containers(session)
+                if cont < max_sessions:
+                    s = AppSession()
+                    s.uuid = uuid.uuid4()
+                    s.user = username
+                    s.email = email
+                    s.last_activity = datetime.datetime.now()
+                    s.gpu = gpu
+                    s.url_path = f"/{s.uuid}/"
+                    # Launch new app-through-VNC-in-browser container (it also sets the "container_name" field)
+                    await launch_app_web_container(s)
+                    container_launched = True
+                    pct = container_orchestrator.get_container_activity(s.container_name)
+                    s.info = {'CPU_pct': pct, 'shared': False}
+                    # Commit new
+                    session.add(s)
+                    session.commit()
+                    # Update nginx.conf and reread Nginx configuration
+                    await refresh_nginx(container_orchestrator, session, nginx_config_path, domain, app_hub_address)
+                else:
+                    rec.update(state="error", error=f"the maximum of {max_sessions} sessions is reached; "
+                                                    "please close other sessions")
+                    return
+            session_uuid = str(s.uuid)
+        except exc.IntegrityError:
+            # `user` and `email` are both UNIQUE, so this means a session for this user already
+            # exists -- another request won the race, or a previous attempt committed a row this
+            # transaction could not see. Adopt the existing session instead of failing with a
+            # 500 and leaving the winner's row behind with no way back to it.
+            #
+            # Deliberately NOT calling stop_remove_container: container_name is derived from the
+            # username, so "our" Deployment and the winner's are the same object. Removing it
+            # here would tear down the session we are about to hand back.
+            logger.warning(f"Session for {username} already exists; adopting it instead of creating a duplicate")
+            session.rollback()
+            s = session.query(AppSession).filter(AppSession.user == username).first()
+            if s is None:
+                rec.update(state="error", error="session conflict")
+                return
+            session_uuid = str(s.uuid)
+        except Exception as e:
+            logger.exception(f"Launch of a session for {username} failed")
+            if container_launched:
+                stop_remove_container(s.container_name)
+            session.rollback()
+            rec.update(state="error", error=type(e).__name__)
+            return
+        finally:
+            session.close()
+
+        rec.update(state="ready", uuid=session_uuid)
+
+
+@app.get("/launch/{launch_id}/status")
+async def launch_status(request: Request, launch_id: str):
+    rec = _launches.get(launch_id)
+    if rec is None or request.cookies.get("launch") != launch_id:
+        return JSONResponse({"state": "error", "error": "this start-up page has expired"}, status_code=404)
+    if rec["state"] != "running":
+        return JSONResponse({"state": rec["state"], "error": rec["error"]})
+    progress = await asyncio.to_thread(launch_progress.pod_progress, rec["container"])
+    return JSONResponse({"state": "running", **progress})
+
+
+@app.get("/launch/{launch_id}/open")
+async def launch_open(request: Request, launch_id: str):
+    rec = _launches.get(launch_id)
+    if rec is None or request.cookies.get("launch") != launch_id or rec["state"] != "ready":
+        return RedirectResponse(url="/", status_code=302)
+    _launches.pop(launch_id, None)
+    response = RedirectResponse(url=f"/sessions/{rec['uuid']}?page=main", status_code=302)
+    response.set_cookie(key="source", value=rec["uuid"])
+    response.delete_cookie("launch")
+    return response
+
 
 @app.post("/login")
 async def login(login_form: OAuth2PasswordRequestForm = Depends()):
