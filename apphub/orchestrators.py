@@ -387,12 +387,16 @@ class Kubernetes(IContainerOrchestrator):
             '  return !isFirefox() && navigator.clipboard && typeof navigator.clipboard.read === "function";')
 
         # To test: docker
-        patches = (f"sed -i 's/websockify/{uid}-ws/g' /usr/share/kasmvnc/www/app/ui.js && "
+        old_client = (f"sed -i 's/websockify/{uid}-ws/g' /usr/share/kasmvnc/www/app/ui.js && "
                    f"sed -i 's/websockify/{uid}-ws/g' /usr/share/kasmvnc/www/dist/main.bundle.js && "
                    f"sed -i '/{src_code}/c\\{new_code}' /usr/share/kasmvnc/www/app/ui.js && "
                    f"sed -i '/{src_code}/c\\{new_code}' /usr/share/kasmvnc/www/dist/main.bundle.js && "
                    # Only the bundle is served to the browser; core/util/browser.js is not
                    f"sed -i '/{clip_src}/c\\{clip_new}' /usr/share/kasmvnc/www/dist/main.bundle.js")
+        # Images up to 2.0 (KasmVNC 1.1.0) need the patches above, applied to the client when the session starts.
+        # From 3.0 (KasmVNC 1.5) the client is built with the same changes (docker-vnc-base nesomic_patch.py) and
+        # these files do not exist; a failing postStart hook would kill the session, so patch only the old layout.
+        patches = f"if [ -f /usr/share/kasmvnc/www/dist/main.bundle.js ]; then {old_client}; fi"
 
         # Overlay that explains a dropped connection (OOM, eviction, node down...) by asking the
         # hub's /services/nsm-diag; see apphub/nsm_diag/static/vnc_overlay.js
