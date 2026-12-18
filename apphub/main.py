@@ -11,6 +11,7 @@ App Hub aims to imitate the functionality of JupyterHub, but for Desktop Apps wh
 - https://docker-py.readthedocs.io/en/stable/
 """
 import asyncio
+import html
 import datetime
 import json
 import os
@@ -1057,6 +1058,7 @@ async def close_session_and_container(request: Request, session_id):
 # sys-admin (super-admin) -> + (from manage session) see session properties of other sessions and can delete sessions
 
 def refresh_index_html(sess,id, proto="http", admin=True, write_to_file=True):
+    id = html.escape(str(id), quote=True)  # goes into HTML attributes; came from the query string
 
     if max_sessions < 1000:
         cont = count_active_session_containers(sess)
@@ -1135,7 +1137,7 @@ def refresh_index_html(sess,id, proto="http", admin=True, write_to_file=True):
     <a href="{_url}" target="_blank" rel="noopener noreferrer">
     <img src="/static/images/3dslicer.png" alt="3D Slicer" style="width:23%" class="w3-circle w3-hover-opacity">
     </a>
-    <h3>{s.user}</h3>
+    <h3>{html.escape(str(s.user))}</h3>
     <p>CPU [%]: {s.info["CPU_pct"]}</p>
     <p>(last checked: {s.last_activity})</p>
     </div>
@@ -1150,6 +1152,7 @@ def refresh_index_html(sess,id, proto="http", admin=True, write_to_file=True):
     return _
 
 def refresh_manage_session_html(sess_uuid, sess, page, proto="http", admin=True, write_to_file=True):
+    sess_uuid = html.escape(str(sess_uuid), quote=True)  # from the URL path
     s_local = sess.query(AppSession).get(sess_uuid)
     if not s_local:
         _ = f"""
@@ -1304,7 +1307,7 @@ def refresh_manage_session_html(sess_uuid, sess, page, proto="http", admin=True,
                     <svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" fill="black" class="bi bi-display" viewBox="0 0 16 16">
 		            <path d="M0 4s0-2 2-2h12s2 0 2 2v6s0 2-2 2h-4q0 1 .25 1.5H11a.5.5 0 0 1 0 1H5a.5.5 0 0 1 0-1h.75Q6 13 6 12H2s-2 0-2-2zm1.398-.855a.76.76 0 0 0-.254.302A1.5 1.5 0 0 0 1 4.01V10c0 .325.078.502.145.602q.105.156.302.254a1.5 1.5 0 0 0 .538.143L2.01 11H14c.325 0 .502-.078.602-.145a.76.76 0 0 0 .254-.302 1.5 1.5 0 0 0 .143-.538L15 9.99V4c0-.325-.078-.502-.145-.602a.76.76 0 0 0-.302-.254A1.5 1.5 0 0 0 13.99 3H2c-.325 0-.502.078-.602.145"/>
 		            </svg>
-                    <p>Access 3D Slicer - {s_local.user}</p>
+                    <p>Access 3D Slicer - {html.escape(str(s_local.user))}</p>
                 </a>
             </label>
         </div>
@@ -1314,7 +1317,7 @@ def refresh_manage_session_html(sess_uuid, sess, page, proto="http", admin=True,
             		<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" fill="black" class="bi bi-folder" viewBox="0 0 16 16">
 			           <path d="M.54 3.87.5 3a2 2 0 0 1 2-2h3.672a2 2 0 0 1 1.414.586l.828.828A2 2 0 0 0 9.828 3h3.982a2 2 0 0 1 1.992 2.181l-.637 7A2 2 0 0 1 13.174 14H2.826a2 2 0 0 1-1.991-1.819l-.637-7a2 2 0 0 1 .342-1.31zM2.19 4a1 1 0 0 0-.996 1.09l.637 7a1 1 0 0 0 .995.91h10.348a1 1 0 0 0 .995-.91l.637-7A1 1 0 0 0 13.81 4zm4.69-1.707A1 1 0 0 0 6.172 2H2.5a1 1 0 0 0-1 .981l.006.139q.323-.119.684-.12h5.396z"/>
 			        </svg>
-                    <p>Access File Manager - {s_local.user}</p>
+                    <p>Access File Manager - {html.escape(str(s_local.user))}</p>
                 </a>
             </label>
         </div>
@@ -1397,8 +1400,8 @@ def refresh_manage_session_html(sess_uuid, sess, page, proto="http", admin=True,
             <td>{ s.uuid }</td>
             <td>{ s.created_at }</td>
             <td>{ s.last_activity }</td>
-            <td>{ s.user }</td>
-            <td>{ s.email }</td>
+            <td>{html.escape(str(s.user))}</td>
+            <td>{html.escape(str(s.email))}</td>
             <td>{ s.container_name }</td>
             <td>{ s.restart }</td>
             <td>{ s.gpu }</td>
@@ -1407,7 +1410,7 @@ def refresh_manage_session_html(sess_uuid, sess, page, proto="http", admin=True,
                     <div class="flex items-center justify-between">
                         <button type="submit"
                                 class="bg-blue-500 hover:bg-blue-700 text-white font-bold py-2 px-4 rounded focus:outline-none focus:shadow-outline">
-                            Delete session { s.user }
+                            Delete session {html.escape(str(s.user))}
                         </button>
                     </div>
                 </form>
@@ -1436,7 +1439,7 @@ def refresh_manage_session_html(sess_uuid, sess, page, proto="http", admin=True,
         <a href="{_url}" target="_blank" rel="noopener noreferrer">
         <img src="/static/images/3dslicer.png" alt="3D Slicer" style="width:23%" class="w3-circle w3-hover-opacity">
         </a>
-        <h3>{s.user}</h3>
+        <h3>{html.escape(str(s.user))}</h3>
         <p>CPU [%]: {s.info["CPU_pct"]}</p>
         <p>(last checked: {s.last_activity})</p>
         </div>
@@ -1729,9 +1732,9 @@ def catch_all(path_name: str, request: Request):
                                         <title>Unknown path</title>
                                       </head>
                                       <body>
-                                      <p>Path: {path_name} not supported</p>
+                                      <p>Path: {html.escape(path_name)} not supported</p>
                                       </body>
-                                    </html>""", status_code=200)
+                                    </html>""", status_code=404)
 
 
 class BackgroundRunner:
