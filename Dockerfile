@@ -27,7 +27,10 @@ RUN apt-get update && \
     unzip \
     && apt-get clean
 
-RUN curl -LO https://storage.googleapis.com/kubernetes-release/release/`curl -s https://storage.googleapis.com/kubernetes-release/release/stable.txt`/bin/linux/amd64/kubectl && \
+# kubectl pinned to the cluster's minor (storage.googleapis.com stopped at v1.22.5); checksum verified.
+ARG KUBECTL_VERSION=v1.37.4
+RUN curl -fsSLO https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl && \
+    echo "$(curl -fsSL https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl.sha256)  kubectl" | sha256sum -c && \
     chmod +x ./kubectl && \
     mv ./kubectl /usr/local/bin/kubectl
 
